@@ -265,6 +265,16 @@ def get_claude_status_history() -> InstanceStatus:
     return InstanceStatus.UNKNOWN
 
 
+def status_priority(status: InstanceStatus) -> int:
+    if status == InstanceStatus.WORKING:
+        return 3
+    if status == InstanceStatus.WAITING_USER_INPUT:
+        return 2
+    if status == InstanceStatus.IDLE:
+        return 1
+    return 0
+
+
 def build_ppid_map() -> Dict[int, int]:
     ppid_map = {}
     ps_output = run_cmd("ps -e -o pid=,ppid=")
@@ -281,6 +291,73 @@ def build_ppid_map() -> Dict[int, int]:
         except ValueError:
             continue
     return ppid_map
+
+
+def is_ancestor(ancestor: int, descendant: int, ppid_map: Dict[int, int], max_depth: int = 64) -> bool:
+    current = descendant
+    depth = 0
+    seen = set()
+    while current > 0 and depth <= max_depth and current not in seen:
+        if current == ancestor:
+            return True
+        seen.add(current)
+        parent = ppid_map.get(current)
+        if parent is None or parent == current:
+            break
+        current = parent
+        depth += 1
+    return False
+
+
+def are_related_pids(pid_a: int, pid_b: int, ppid_map: Dict[int, int]) -> bool:
+    return is_ancestor(pid_a, pid_b, ppid_map) or is_ancestor(pid_b, pid_a, ppid_map)
+
+
+def merge_related_instances(instances: List[ClientInstance]) -> List[ClientInstance]:
+    ppid_map = build_ppid_map()
+    merged = []
+
+    for client_type in ["opencode", "codex", "claude"]:
+        group = [inst for inst in instances if inst.client_type == client_type]
+        visited = set()
+
+        for i, inst in enumerate(group):
+            if i in visited:
+                continue
+
+            cluster_indices = {i}
+            changed = True
+            while changed:
+                changed = False
+                for j, other in enumerate(group):
+                    if j in cluster_indices:
+                        continue
+                    if any(are_related_pids(group[k].pid, other.pid, ppid_map) for k in cluster_indices):
+                        cluster_indices.add(j)
+                        changed = True
+
+            for idx in cluster_indices:
+                visited.add(idx)
+
+            cluster = [group[idx] for idx in sorted(cluster_indices)]
+            best = max(cluster, key=lambda x: status_priority(x.status))
+            merged_inst = ClientInstance(
+                client_type=client_type,
+                pid=min(c.pid for c in cluster),
+                work_dir=best.work_dir,
+                status=best.status,
+                api_endpoint=best.api_endpoint,
+                details=dict(best.details),
+            )
+            member_pids = sorted(c.pid for c in cluster)
+            merged_inst.details["merged_member_pids"] = member_pids
+            merged_inst.details["merged_member_count"] = len(member_pids)
+            if len(member_pids) > 1:
+                merged_inst.details["merged_by_process_relation"] = True
+
+            merged.append(merged_inst)
+
+    return merged
 
 
 def get_ancestor_distances(start_pid: int, ppid_map: Dict[int, int], max_depth: int = 64) -> Dict[int, int]:
@@ -353,11 +430,20 @@ def attach_x11_windows(instances: List[ClientInstance]) -> dict:
 
     for inst in instances:
         root_pids = [inst.pid]
+        member_pids = inst.details.get("merged_member_pids")
+        if isinstance(member_pids, list):
+            for member_pid in member_pids:
+                if isinstance(member_pid, int) and member_pid > 0 and member_pid not in root_pids:
+                    root_pids.append(member_pid)
+
         core_pid = inst.details.get("core_pid")
         if isinstance(core_pid, int) and core_pid > 0:
-            root_pids.append(core_pid)
+            if core_pid not in root_pids:
+                root_pids.append(core_pid)
         elif isinstance(core_pid, str) and core_pid.isdigit():
-            root_pids.append(int(core_pid))
+            core_pid_int = int(core_pid)
+            if core_pid_int not in root_pids:
+                root_pids.append(core_pid_int)
 
         ancestor_maps = []
         for root_pid in root_pids:
@@ -468,6 +554,14 @@ def collect_all_instances() -> List[ClientInstance]:
             details={"json_stream": "claude --print --output-format stream-json"}
         ))
     print(f"  找到 {len(claude_list)} 个实例")
+
+    before_merge_count = len(instances)
+    instances = merge_related_instances(instances)
+    if len(instances) != before_merge_count:
+        print(
+            f"\n[归并] 检测到从属关系进程: "
+            f"{before_merge_count} -> {len(instances)} 个实例"
+        )
 
     print("\n[4/4] 匹配 X11 窗口...")
     x11_stats = attach_x11_windows(instances)
