@@ -64,11 +64,14 @@ def get_work_dir(pid: int) -> str:
 
 
 def check_port(port: int) -> bool:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.settimeout(1)
-    result = sock.connect_ex(('127.0.0.1', port))
-    sock.close()
-    return result == 0
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(1)
+        result = sock.connect_ex(('127.0.0.1', port))
+        sock.close()
+        return result == 0
+    except Exception:
+        return False
 
 
 def find_opencode_instances() -> List[dict]:
@@ -675,10 +678,11 @@ def attach_x11_windows(instances: List[ClientInstance]) -> dict:
     return {"window_count": len(windows), "matched_instances": matched_instances}
 
 
-def collect_all_instances() -> List[ClientInstance]:
+def collect_all_instances(verbose: bool = True) -> List[ClientInstance]:
     instances = []
 
-    print("\n[1/4] 检测 opencode 实例 (SSE API)...")
+    if verbose:
+        print("\n[1/4] 检测 opencode 实例 (SSE API)...")
     opencode_list = find_opencode_instances()
     sse_ports = scan_opencode_ports()
     sse_available = len(sse_ports) > 0
@@ -698,9 +702,11 @@ def collect_all_instances() -> List[ClientInstance]:
             api_endpoint=endpoint,
             details={"sse_available": sse_available, "ports": sse_ports, **opencode_debug}
         ))
-    print(f"  找到 {len(opencode_list)} 个实例, SSE {'可用 (端口: ' + str(sse_ports) + ')' if sse_available else '不可用 (使用日志检测)'}")
+    if verbose:
+        print(f"  找到 {len(opencode_list)} 个实例, SSE {'可用 (端口: ' + str(sse_ports) + ')' if sse_available else '不可用 (使用日志检测)'}")
 
-    print("\n[2/4] 检测 codex 实例 (JSON-RPC WebSocket)...")
+    if verbose:
+        print("\n[2/4] 检测 codex 实例 (JSON-RPC WebSocket)...")
     codex_list = find_codex_instances()
     ws_port = None
     for port in [37173, 18080, 18081]:
@@ -723,9 +729,11 @@ def collect_all_instances() -> List[ClientInstance]:
             api_endpoint=endpoint,
             details={"core_pid": inst.get("core_pid"), "ws_available": ws_available}
         ))
-    print(f"  找到 {len(codex_list)} 个实例, WebSocket {'可用 (端口: ' + str(ws_port) + ')' if ws_available else '不可用 (使用进程检测)'}")
+    if verbose:
+        print(f"  找到 {len(codex_list)} 个实例, WebSocket {'可用 (端口: ' + str(ws_port) + ')' if ws_available else '不可用 (使用进程检测)'}")
 
-    print("\n[3/4] 检测 claude 实例 (JSON Stream)...")
+    if verbose:
+        print("\n[3/4] 检测 claude 实例 (JSON Stream)...")
     claude_list = find_claude_instances()
     for inst in claude_list:
         status = get_claude_status_history()
@@ -738,27 +746,50 @@ def collect_all_instances() -> List[ClientInstance]:
             status=status,
             details={"json_stream": "claude --print --output-format stream-json"}
         ))
-    print(f"  找到 {len(claude_list)} 个实例")
+    if verbose:
+        print(f"  找到 {len(claude_list)} 个实例")
 
     before_merge_count = len(instances)
     instances = merge_related_instances(instances)
-    if len(instances) != before_merge_count:
+    if verbose and len(instances) != before_merge_count:
         print(
             f"\n[归并] 检测到从属关系进程: "
             f"{before_merge_count} -> {len(instances)} 个实例"
         )
 
-    print("\n[4/4] 匹配 X11 窗口...")
+    if verbose:
+        print("\n[4/4] 匹配 X11 窗口...")
     x11_stats = attach_x11_windows(instances)
-    if x11_stats["window_count"] == 0:
-        print("  未发现可用 X11 窗口信息 (DISPLAY/xprop 或窗口属性不可用)")
-    else:
-        print(
-            f"  扫描到 {x11_stats['window_count']} 个窗口, "
-            f"匹配到 {x11_stats['matched_instances']}/{len(instances)} 个实例"
-        )
+    if verbose:
+        if x11_stats["window_count"] == 0:
+            print("  未发现可用 X11 窗口信息 (DISPLAY/xprop 或窗口属性不可用)")
+        else:
+            print(
+                f"  扫描到 {x11_stats['window_count']} 个窗口, "
+                f"匹配到 {x11_stats['matched_instances']}/{len(instances)} 个实例"
+            )
 
     return instances
+
+
+def list_instances_snapshot() -> List[dict]:
+    instances = collect_all_instances(verbose=False)
+    snapshot = []
+    for inst in instances:
+        snapshot.append({
+            "client_type": inst.client_type,
+            "pid": inst.pid,
+            "work_dir": str(inst.work_dir),
+            "status": inst.status.name,
+            "status_text": inst.status.value,
+            "api_endpoint": inst.api_endpoint,
+            "window_id": inst.window_id,
+            "window_pid": inst.window_pid,
+            "window_title": inst.window_title,
+            "window_match_distance": inst.window_match_distance,
+            "details": dict(inst.details),
+        })
+    return snapshot
 
 
 def print_results(instances: List[ClientInstance]):
