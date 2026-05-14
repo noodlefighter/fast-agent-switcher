@@ -5,6 +5,7 @@ import re
 import socket
 import subprocess
 import time
+from datetime import datetime
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -114,16 +115,140 @@ def get_opencode_status_sse(port: int) -> InstanceStatus:
         resp = requests.get(f"http://127.0.0.1:{port}/session/status", timeout=2)
         if resp.status_code == 200:
             data = resp.json()
-            status_str = str(data.get("status", "")).lower()
-            if "idle" in status_str:
-                return InstanceStatus.IDLE
-            elif "busy" in status_str or "working" in status_str:
-                return InstanceStatus.WORKING
-            elif "waiting" in status_str:
-                return InstanceStatus.WAITING_USER_INPUT
+            return parse_opencode_status_payload(data)
     except:
         pass
     return InstanceStatus.UNKNOWN
+
+
+def status_from_priority(statuses: List[InstanceStatus]) -> InstanceStatus:
+    if not statuses:
+        return InstanceStatus.UNKNOWN
+    return max(statuses, key=status_priority)
+
+
+def parse_opencode_status_value(raw_status: str) -> InstanceStatus:
+    normalized = re.sub(r"[^a-z0-9]+", "_", raw_status.strip().lower()).strip("_")
+    if not normalized:
+        return InstanceStatus.UNKNOWN
+
+    idle_values = {"idle", "session_idle"}
+    working_values = {
+        "busy",
+        "working",
+        "active",
+        "streaming",
+        "running",
+        "in_progress",
+        "processing",
+        "retry",
+    }
+    waiting_values = {"pending", "waiting", "waiting_user_input", "awaiting_input", "paused"}
+
+    if normalized in idle_values:
+        return InstanceStatus.IDLE
+    if normalized in working_values:
+        return InstanceStatus.WORKING
+    if normalized in waiting_values:
+        return InstanceStatus.WAITING_USER_INPUT
+    return InstanceStatus.UNKNOWN
+
+
+def parse_opencode_status_payload(data) -> InstanceStatus:
+    raw_values = []
+
+    if isinstance(data, dict):
+        top_status = data.get("status")
+        if isinstance(top_status, str):
+            raw_values.append(top_status)
+
+        for value in data.values():
+            if isinstance(value, str):
+                raw_values.append(value)
+            elif isinstance(value, dict):
+                nested_status = value.get("status")
+                if isinstance(nested_status, str):
+                    raw_values.append(nested_status)
+                nested_state = value.get("state")
+                if isinstance(nested_state, str):
+                    raw_values.append(nested_state)
+    elif isinstance(data, list):
+        for value in data:
+            if isinstance(value, str):
+                raw_values.append(value)
+            elif isinstance(value, dict):
+                nested_status = value.get("status")
+                if isinstance(nested_status, str):
+                    raw_values.append(nested_status)
+
+    statuses = [parse_opencode_status_value(v) for v in raw_values]
+    statuses = [s for s in statuses if s != InstanceStatus.UNKNOWN]
+    return status_from_priority(statuses)
+
+
+def parse_status_from_log_line(line: str) -> InstanceStatus:
+    line_lower = line.lower()
+    if "session.idle" in line_lower:
+        return InstanceStatus.IDLE
+
+    if "session.status" in line_lower:
+        status_match = re.search(r'["\']status["\']\s*[:=]\s*["\']?([a-zA-Z0-9._-]+)', line)
+        if status_match:
+            return parse_opencode_status_value(status_match.group(1))
+
+        if " idle" in line_lower or "status=idle" in line_lower:
+            return InstanceStatus.IDLE
+        if " busy" in line_lower or "status=busy" in line_lower:
+            return InstanceStatus.WORKING
+        if " pending" in line_lower or "status=pending" in line_lower:
+            return InstanceStatus.WAITING_USER_INPUT
+
+    has_message_part_publish = (
+        ("type=message.part.delta" in line_lower or "type=message.part.updated" in line_lower)
+        and "publishing" in line_lower
+    )
+    if has_message_part_publish:
+        return InstanceStatus.WORKING
+
+    return InstanceStatus.UNKNOWN
+
+
+def extract_log_timestamp_epoch(line: str) -> Optional[float]:
+    m = re.search(r"\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})\b", line)
+    if not m:
+        return None
+    try:
+        return datetime.fromisoformat(m.group(1)).timestamp()
+    except:
+        return None
+
+
+def get_process_start_epoch(pid: int) -> Optional[float]:
+    proc_path = Path(f"/proc/{pid}")
+    if not proc_path.exists():
+        return None
+    try:
+        return proc_path.stat().st_ctime
+    except:
+        return None
+
+
+def choose_opencode_log_file(pid: int, log_files: List[Path]) -> Optional[Path]:
+    if not log_files:
+        return None
+
+    proc_start = get_process_start_epoch(pid)
+    sorted_logs = sorted(log_files, key=lambda f: f.stat().st_mtime, reverse=True)
+    if proc_start is None:
+        return sorted_logs[0]
+
+    for log_file in sorted_logs:
+        try:
+            if log_file.stat().st_mtime >= proc_start - 120:
+                return log_file
+        except:
+            continue
+    return sorted_logs[0]
 
 
 def get_opencode_status_log(pid: int) -> InstanceStatus:
@@ -133,17 +258,26 @@ def get_opencode_status_log(pid: int) -> InstanceStatus:
     log_files = list(log_dir.glob("*.log"))
     if not log_files:
         return InstanceStatus.UNKNOWN
-    latest_log = max(log_files, key=lambda f: f.stat().st_mtime)
+
+    latest_log = choose_opencode_log_file(pid, log_files)
+    if latest_log is None:
+        return InstanceStatus.UNKNOWN
+
     try:
         with open(latest_log, 'r') as f:
             lines = f.readlines()
-        for line in reversed(lines):
-            if "session.idle" in line:
-                return InstanceStatus.IDLE
-            elif "message.part.delta" in line or "message.part.updated" in line:
-                return InstanceStatus.WORKING
-            elif "session.status" in line:
-                return InstanceStatus.WAITING_USER_INPUT
+        now = time.time()
+        for line in reversed(lines[-500:]):
+            status = parse_status_from_log_line(line)
+            if status == InstanceStatus.UNKNOWN:
+                continue
+
+            if status == InstanceStatus.WORKING:
+                event_ts = extract_log_timestamp_epoch(line)
+                if event_ts is not None and now - event_ts > 90:
+                    return InstanceStatus.IDLE
+
+            return status
     except:
         pass
     return InstanceStatus.UNKNOWN
@@ -263,6 +397,56 @@ def get_claude_status_history() -> InstanceStatus:
     except:
         pass
     return InstanceStatus.UNKNOWN
+
+
+def get_opencode_status_log_with_details(pid: int) -> tuple[InstanceStatus, dict]:
+    details = {}
+    log_dir = Path.home() / ".local/share/opencode/log"
+    if not log_dir.exists():
+        details["log_reason"] = "log_dir_missing"
+        return InstanceStatus.UNKNOWN, details
+
+    log_files = list(log_dir.glob("*.log"))
+    if not log_files:
+        details["log_reason"] = "log_files_missing"
+        return InstanceStatus.UNKNOWN, details
+
+    latest_log = choose_opencode_log_file(pid, log_files)
+    if latest_log is None:
+        details["log_reason"] = "log_select_failed"
+        return InstanceStatus.UNKNOWN, details
+
+    details["log_file"] = str(latest_log)
+    try:
+        details["log_mtime"] = int(latest_log.stat().st_mtime)
+    except:
+        pass
+
+    try:
+        with open(latest_log, 'r') as f:
+            lines = f.readlines()
+        now = time.time()
+        for line in reversed(lines[-500:]):
+            status = parse_status_from_log_line(line)
+            if status == InstanceStatus.UNKNOWN:
+                continue
+
+            details["log_last_status_line"] = line.strip()[:220]
+            event_ts = extract_log_timestamp_epoch(line)
+            if event_ts is not None:
+                details["log_last_status_age_sec"] = int(max(0, now - event_ts))
+
+            if status == InstanceStatus.WORKING and event_ts is not None and now - event_ts > 90:
+                details["log_working_stale"] = True
+                return InstanceStatus.IDLE, details
+
+            return status, details
+    except:
+        details["log_reason"] = "log_read_failed"
+        return InstanceStatus.UNKNOWN, details
+
+    details["log_reason"] = "no_status_event"
+    return InstanceStatus.UNKNOWN, details
 
 
 def status_priority(status: InstanceStatus) -> int:
@@ -502,8 +686,9 @@ def collect_all_instances() -> List[ClientInstance]:
         if sse_available:
             status = get_opencode_status_sse(sse_ports[0])
             endpoint = f"http://127.0.0.1:{sse_ports[0]}"
+            opencode_debug = {}
         else:
-            status = get_opencode_status_log(inst["pid"])
+            status, opencode_debug = get_opencode_status_log_with_details(inst["pid"])
             endpoint = None
         instances.append(ClientInstance(
             client_type="opencode",
@@ -511,7 +696,7 @@ def collect_all_instances() -> List[ClientInstance]:
             work_dir=inst["work_dir"],
             status=status,
             api_endpoint=endpoint,
-            details={"sse_available": sse_available, "ports": sse_ports}
+            details={"sse_available": sse_available, "ports": sse_ports, **opencode_debug}
         ))
     print(f"  找到 {len(opencode_list)} 个实例, SSE {'可用 (端口: ' + str(sse_ports) + ')' if sse_available else '不可用 (使用日志检测)'}")
 
