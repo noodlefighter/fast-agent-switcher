@@ -1,0 +1,563 @@
+#!/usr/bin/env python3
+import json
+import os
+import re
+import socket
+import subprocess
+import time
+from dataclasses import dataclass, field
+from enum import Enum
+from pathlib import Path
+from typing import Dict, List, Optional
+
+try:
+    import requests
+except ImportError:
+    requests = None
+
+try:
+    import websocket
+except ImportError:
+    websocket = None
+
+
+class InstanceStatus(Enum):
+    IDLE = "空闲"
+    WAITING_USER_INPUT = "等待用户输入"
+    WORKING = "工作中"
+    UNKNOWN = "未知"
+
+
+@dataclass
+class ClientInstance:
+    client_type: str
+    pid: int
+    work_dir: str
+    status: InstanceStatus
+    api_endpoint: Optional[str] = None
+    window_id: Optional[str] = None
+    window_pid: Optional[int] = None
+    window_title: Optional[str] = None
+    window_match_distance: Optional[int] = None
+    details: dict = field(default_factory=dict)
+
+
+def run_cmd(cmd: str, timeout: int = 5) -> str:
+    try:
+        result = subprocess.run(
+            cmd, shell=True, capture_output=True, text=True, timeout=timeout
+        )
+        return result.stdout.strip()
+    except:
+        return ""
+
+
+def get_work_dir(pid: int) -> str:
+    cwd_path = f"/proc/{pid}/cwd"
+    if Path(cwd_path).exists():
+        try:
+            return Path(cwd_path).readlink()
+        except:
+            pass
+    return "未知"
+
+
+def check_port(port: int) -> bool:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(1)
+    result = sock.connect_ex(('127.0.0.1', port))
+    sock.close()
+    return result == 0
+
+
+def find_opencode_instances() -> List[dict]:
+    instances = []
+    ps_output = run_cmd("ps -e -o pid=,args=")
+    for line in ps_output.split('\n'):
+        if not line.strip() or 'opencode' not in line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) < 2:
+            continue
+        try:
+            pid = int(parts[0])
+            args = parts[1]
+            if '.opencode' in args or ('opencode' in args and 'node' in args):
+                instances.append({
+                    "pid": pid,
+                    "work_dir": get_work_dir(pid),
+                    "args": args
+                })
+        except ValueError:
+            continue
+    return instances
+
+
+def scan_opencode_ports() -> List[int]:
+    if not requests:
+        return []
+    open_ports = []
+    for port in range(4096, 4120):
+        try:
+            resp = requests.get(f"http://127.0.0.1:{port}/global/health", timeout=1)
+            if resp.status_code == 200:
+                open_ports.append(port)
+        except:
+            continue
+    return open_ports
+
+
+def get_opencode_status_sse(port: int) -> InstanceStatus:
+    if not requests:
+        return InstanceStatus.UNKNOWN
+    try:
+        resp = requests.get(f"http://127.0.0.1:{port}/session/status", timeout=2)
+        if resp.status_code == 200:
+            data = resp.json()
+            status_str = str(data.get("status", "")).lower()
+            if "idle" in status_str:
+                return InstanceStatus.IDLE
+            elif "busy" in status_str or "working" in status_str:
+                return InstanceStatus.WORKING
+            elif "waiting" in status_str:
+                return InstanceStatus.WAITING_USER_INPUT
+    except:
+        pass
+    return InstanceStatus.UNKNOWN
+
+
+def get_opencode_status_log(pid: int) -> InstanceStatus:
+    log_dir = Path.home() / ".local/share/opencode/log"
+    if not log_dir.exists():
+        return InstanceStatus.UNKNOWN
+    log_files = list(log_dir.glob("*.log"))
+    if not log_files:
+        return InstanceStatus.UNKNOWN
+    latest_log = max(log_files, key=lambda f: f.stat().st_mtime)
+    try:
+        with open(latest_log, 'r') as f:
+            lines = f.readlines()
+        for line in reversed(lines):
+            if "session.idle" in line:
+                return InstanceStatus.IDLE
+            elif "message.part.delta" in line or "message.part.updated" in line:
+                return InstanceStatus.WORKING
+            elif "session.status" in line:
+                return InstanceStatus.WAITING_USER_INPUT
+    except:
+        pass
+    return InstanceStatus.UNKNOWN
+
+
+def find_codex_instances() -> List[dict]:
+    instances = []
+    ps_output = run_cmd("ps -e -o pid=,ppid=,args=")
+    seen_main = set()
+    for line in ps_output.split('\n'):
+        if not line.strip() or 'codex' not in line.lower():
+            continue
+        parts = line.split(None, 2)
+        if len(parts) < 3:
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1])
+            args = parts[2]
+            if 'codex-linux' in args or ('codex' in args and 'vendor' in args):
+                if ppid not in seen_main:
+                    instances.append({
+                        "pid": ppid,
+                        "core_pid": pid,
+                        "work_dir": get_work_dir(ppid),
+                        "args": args
+                    })
+                    seen_main.add(ppid)
+        except ValueError:
+            continue
+    return instances
+
+
+def get_codex_status_ws(port: int) -> InstanceStatus:
+    if not websocket:
+        return InstanceStatus.UNKNOWN
+    try:
+        ws = websocket.create_connection(f"ws://127.0.0.1:{port}", timeout=3)
+        init_msg = json.dumps({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "clientInfo": {"name": "status-checker", "version": "1.0"},
+                "capabilities": {}
+            }
+        })
+        ws.send(init_msg)
+        ws.settimeout(3)
+        result = ws.recv()
+        ws.close()
+        data = json.loads(result)
+        if "result" in data:
+            return InstanceStatus.IDLE
+    except:
+        pass
+    return InstanceStatus.UNKNOWN
+
+
+def get_codex_status_process(pid: int) -> InstanceStatus:
+    lock_files = list(Path.home().glob(".codex/tmp/arg*/*.lock"))
+    if not lock_files:
+        return InstanceStatus.IDLE
+    cpu_str = run_cmd(f"ps -p {pid} -o %cpu=")
+    try:
+        cpu = float(cpu_str.strip())
+        if cpu > 1.0:
+            return InstanceStatus.WORKING
+    except:
+        pass
+    return InstanceStatus.WAITING_USER_INPUT
+
+
+def find_claude_instances() -> List[dict]:
+    instances = []
+    ps_output = run_cmd("ps -e -o pid=,args=")
+    for line in ps_output.split('\n'):
+        if not line.strip() or 'claude' not in line.lower():
+            continue
+        parts = line.split(None, 1)
+        if len(parts) < 2:
+            continue
+        try:
+            pid = int(parts[0])
+            args = parts[1]
+            if args.strip() == 'claude' or (args.startswith('claude') and 'node' not in args):
+                instances.append({
+                    "pid": pid,
+                    "work_dir": get_work_dir(pid),
+                    "args": args
+                })
+        except ValueError:
+            continue
+    return instances
+
+
+def get_claude_status_history() -> InstanceStatus:
+    history_file = Path.home() / ".claude" / "history.jsonl"
+    if not history_file.exists():
+        return InstanceStatus.UNKNOWN
+    try:
+        with open(history_file, 'r') as f:
+            lines = f.readlines()
+        if not lines:
+            return InstanceStatus.UNKNOWN
+        last_line = lines[-1].strip()
+        if last_line:
+            data = json.loads(last_line)
+            timestamp = data.get("timestamp", 0)
+            if timestamp > 1e12:
+                timestamp = timestamp / 1000
+            now = time.time()
+            if now - timestamp < 300:
+                return InstanceStatus.WORKING
+            elif now - timestamp < 3600:
+                return InstanceStatus.IDLE
+    except:
+        pass
+    return InstanceStatus.UNKNOWN
+
+
+def build_ppid_map() -> Dict[int, int]:
+    ppid_map = {}
+    ps_output = run_cmd("ps -e -o pid=,ppid=")
+    for line in ps_output.split('\n'):
+        if not line.strip():
+            continue
+        parts = line.split()
+        if len(parts) != 2:
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1])
+            ppid_map[pid] = ppid
+        except ValueError:
+            continue
+    return ppid_map
+
+
+def get_ancestor_distances(start_pid: int, ppid_map: Dict[int, int], max_depth: int = 64) -> Dict[int, int]:
+    distances = {}
+    current = start_pid
+    depth = 0
+    while current > 0 and depth <= max_depth and current not in distances:
+        distances[current] = depth
+        parent = ppid_map.get(current)
+        if parent is None or parent == current:
+            break
+        current = parent
+        depth += 1
+    return distances
+
+
+def parse_xprop_title(xprop_output: str) -> str:
+    for key in ["_NET_WM_NAME", "WM_NAME"]:
+        for line in xprop_output.split('\n'):
+            if not line.startswith(key):
+                continue
+            if "= " not in line:
+                continue
+            value = line.split("= ", 1)[1].strip()
+            if value.startswith('"') and value.endswith('"') and len(value) >= 2:
+                value = value[1:-1]
+            return value
+    return ""
+
+
+def list_x11_windows() -> List[dict]:
+    if not os.environ.get("DISPLAY"):
+        return []
+
+    root_props = run_cmd("xprop -root _NET_CLIENT_LIST_STACKING 2>/dev/null")
+    if not root_props:
+        root_props = run_cmd("xprop -root _NET_CLIENT_LIST 2>/dev/null")
+    if not root_props:
+        return []
+
+    window_ids = re.findall(r"0x[0-9a-fA-F]+", root_props)
+    windows = []
+    for wid in window_ids:
+        props = run_cmd(f"xprop -id {wid} _NET_WM_PID _NET_WM_NAME WM_NAME 2>/dev/null")
+        if not props:
+            continue
+        pid_match = re.search(r"_NET_WM_PID\(CARDINAL\) = (\d+)", props)
+        if not pid_match:
+            continue
+        try:
+            wpid = int(pid_match.group(1))
+        except ValueError:
+            continue
+
+        windows.append({
+            "id": wid,
+            "pid": wpid,
+            "title": parse_xprop_title(props),
+        })
+    return windows
+
+
+def attach_x11_windows(instances: List[ClientInstance]) -> dict:
+    windows = list_x11_windows()
+    if not windows:
+        return {"window_count": 0, "matched_instances": 0}
+
+    ppid_map = build_ppid_map()
+    matched_instances = 0
+
+    for inst in instances:
+        root_pids = [inst.pid]
+        core_pid = inst.details.get("core_pid")
+        if isinstance(core_pid, int) and core_pid > 0:
+            root_pids.append(core_pid)
+        elif isinstance(core_pid, str) and core_pid.isdigit():
+            root_pids.append(int(core_pid))
+
+        ancestor_maps = []
+        for root_pid in root_pids:
+            ancestor_maps.append((root_pid, get_ancestor_distances(root_pid, ppid_map)))
+
+        best_match = None
+        candidate_count = 0
+        for win in windows:
+            wpid = win["pid"]
+            best_distance = None
+            matched_root_pid = None
+
+            for root_pid, distances in ancestor_maps:
+                if wpid not in distances:
+                    continue
+                distance = distances[wpid]
+                if best_distance is None or distance < best_distance:
+                    best_distance = distance
+                    matched_root_pid = root_pid
+
+            if best_distance is None:
+                continue
+
+            candidate_count += 1
+            score = (best_distance, 0 if wpid in root_pids else 1)
+            if best_match is None or score < best_match["score"]:
+                best_match = {
+                    "window": win,
+                    "score": score,
+                    "distance": best_distance,
+                    "matched_root_pid": matched_root_pid,
+                }
+
+        inst.details["x11_candidate_count"] = candidate_count
+        if not best_match:
+            continue
+
+        matched_instances += 1
+        inst.window_id = best_match["window"]["id"]
+        inst.window_pid = best_match["window"]["pid"]
+        inst.window_title = best_match["window"]["title"] or "未知"
+        inst.window_match_distance = best_match["distance"]
+        inst.details["x11_matched_root_pid"] = best_match["matched_root_pid"]
+
+    return {"window_count": len(windows), "matched_instances": matched_instances}
+
+
+def collect_all_instances() -> List[ClientInstance]:
+    instances = []
+
+    print("\n[1/4] 检测 opencode 实例 (SSE API)...")
+    opencode_list = find_opencode_instances()
+    sse_ports = scan_opencode_ports()
+    sse_available = len(sse_ports) > 0
+    for inst in opencode_list:
+        if sse_available:
+            status = get_opencode_status_sse(sse_ports[0])
+            endpoint = f"http://127.0.0.1:{sse_ports[0]}"
+        else:
+            status = get_opencode_status_log(inst["pid"])
+            endpoint = None
+        instances.append(ClientInstance(
+            client_type="opencode",
+            pid=inst["pid"],
+            work_dir=inst["work_dir"],
+            status=status,
+            api_endpoint=endpoint,
+            details={"sse_available": sse_available, "ports": sse_ports}
+        ))
+    print(f"  找到 {len(opencode_list)} 个实例, SSE {'可用 (端口: ' + str(sse_ports) + ')' if sse_available else '不可用 (使用日志检测)'}")
+
+    print("\n[2/4] 检测 codex 实例 (JSON-RPC WebSocket)...")
+    codex_list = find_codex_instances()
+    ws_port = None
+    for port in [37173, 18080, 18081]:
+        if check_port(port):
+            ws_port = port
+            break
+    ws_available = ws_port is not None
+    for inst in codex_list:
+        if ws_available:
+            status = get_codex_status_ws(ws_port)
+            endpoint = f"ws://127.0.0.1:{ws_port}"
+        else:
+            status = get_codex_status_process(inst["pid"])
+            endpoint = None
+        instances.append(ClientInstance(
+            client_type="codex",
+            pid=inst["pid"],
+            work_dir=inst["work_dir"],
+            status=status,
+            api_endpoint=endpoint,
+            details={"core_pid": inst.get("core_pid"), "ws_available": ws_available}
+        ))
+    print(f"  找到 {len(codex_list)} 个实例, WebSocket {'可用 (端口: ' + str(ws_port) + ')' if ws_available else '不可用 (使用进程检测)'}")
+
+    print("\n[3/4] 检测 claude 实例 (JSON Stream)...")
+    claude_list = find_claude_instances()
+    for inst in claude_list:
+        status = get_claude_status_history()
+        if status == InstanceStatus.UNKNOWN:
+            status = InstanceStatus.IDLE
+        instances.append(ClientInstance(
+            client_type="claude",
+            pid=inst["pid"],
+            work_dir=inst["work_dir"],
+            status=status,
+            details={"json_stream": "claude --print --output-format stream-json"}
+        ))
+    print(f"  找到 {len(claude_list)} 个实例")
+
+    print("\n[4/4] 匹配 X11 窗口...")
+    x11_stats = attach_x11_windows(instances)
+    if x11_stats["window_count"] == 0:
+        print("  未发现可用 X11 窗口信息 (DISPLAY/xprop 或窗口属性不可用)")
+    else:
+        print(
+            f"  扫描到 {x11_stats['window_count']} 个窗口, "
+            f"匹配到 {x11_stats['matched_instances']}/{len(instances)} 个实例"
+        )
+
+    return instances
+
+
+def print_results(instances: List[ClientInstance]):
+    print("\n" + "=" * 80)
+    print("枚举结果")
+    print("=" * 80)
+
+    for client_type, label, api_name in [
+        ("opencode", "OpenCode", "SSE API"),
+        ("codex", "Codex", "JSON-RPC WebSocket"),
+        ("claude", "Claude Code", "JSON Stream")
+    ]:
+        type_instances = [i for i in instances if i.client_type == client_type]
+        print(f"\n【{label} 实例】共 {len(type_instances)} 个 ({api_name})")
+        print("-" * 40)
+        for i, inst in enumerate(type_instances, 1):
+            print(f"  实例 {i}:")
+            print(f"    PID: {inst.pid}")
+            print(f"    工作目录: {inst.work_dir}")
+            print(f"    状态: {inst.status.value}")
+            if inst.window_id:
+                print(f"    X11 窗口: {inst.window_id}")
+                print(f"    窗口 PID: {inst.window_pid}")
+                print(f"    窗口标题: {inst.window_title}")
+                print(f"    匹配距离: {inst.window_match_distance}")
+            else:
+                print("    X11 窗口: 未匹配")
+            if inst.api_endpoint:
+                print(f"    API 端点: {inst.api_endpoint}")
+            if inst.details:
+                extra = ", ".join(f"{k}={v}" for k, v in inst.details.items())
+                print(f"    详情: {extra}")
+        print()
+
+    print("=" * 80)
+    print("统计信息")
+    print("=" * 80)
+    by_type = {}
+    by_status = {}
+    for inst in instances:
+        by_type[inst.client_type] = by_type.get(inst.client_type, 0) + 1
+        by_status[inst.status.value] = by_status.get(inst.status.value, 0) + 1
+    matched_windows = sum(1 for inst in instances if inst.window_id)
+    print("\n按客户端类型:")
+    for t, c in by_type.items():
+        print(f"  {t}: {c}")
+    print("\n按状态:")
+    for s, c in by_status.items():
+        print(f"  {s}: {c}")
+    print(f"\nX11 窗口匹配: {matched_windows}/{len(instances)}")
+
+    print("\n" + "=" * 80)
+    print("API 使用说明")
+    print("=" * 80)
+    print("""
+1. OpenCode SSE API:
+   - 启动服务: opencode serve --port 4096
+   - 连接 SSE: GET http://localhost:4096/global/event
+   - 查询状态: GET http://localhost:4096/session/status
+
+2. Codex JSON-RPC WebSocket:
+   - 启动服务: codex app-server --listen ws://127.0.0.1:18080
+   - 初始化: {"jsonrpc":"2.0","id":1,"method":"initialize",...}
+   - 获取线程: {"jsonrpc":"2.0","id":2,"method":"thread/loaded/list",...}
+
+3. Claude Code JSON Stream:
+   - 非交互模式: claude --print --output-format json "prompt"
+   - 流式输出: claude --print --output-format stream-json "prompt"
+""")
+
+
+def main():
+    print("=" * 80)
+    print("枚举所有运行中的 opencode/codex/claude 实例")
+    print("=" * 80)
+    instances = collect_all_instances()
+    print_results(instances)
+
+
+if __name__ == "__main__":
+    main()
